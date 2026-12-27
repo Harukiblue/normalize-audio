@@ -1,3 +1,5 @@
+import Editor, { Scissors } from "./Editor";
+import type { Clip, Waveform } from "./timeline";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AudioPreview,
@@ -62,6 +64,10 @@ export default function App() {
   const [selection, setSelection] = useState<AudioSelection | null>(null);
   const [preview, setPreview] = useState<AudioPreview | null>(null);
   const [targetLufs, setTargetLufs] = useState<number>(LOUDNESS_TARGET.defaultIntegrated);
+  const [waveform, setWaveform] = useState<Waveform | null>(null);
+  const [clips, setClips] = useState<Clip[]>();
+  const [loadingEditor, setLoadingEditor] = useState(false);
+  const [editorError, setEditorError] = useState("");
   const [progress, setProgress] = useState<ProcessingProgress | null>(null);
   const [result, setResult] = useState<ProcessingResult | null>(null);
   const [failure, setFailure] = useState<ProcessingFailure | null>(null);
@@ -98,6 +104,9 @@ export default function App() {
 
   const prepare = useCallback(async (audio: AudioSelection) => {
     setSelection(audio);
+    setWaveform(null);
+    setClips(undefined);
+    setEditorError("");
     setPreview(null);
     setTargetLufs(LOUDNESS_TARGET.defaultIntegrated);
     setFailure(null);
@@ -119,6 +128,19 @@ export default function App() {
     }
   }, []);
 
+  async function openEditor() {
+    if (!preview) return;
+    setLoadingEditor(true);
+    setEditorError("");
+    try {
+      setWaveform(await window.sermonCleaner.prepareEditor(preview.previewId));
+    } catch (error) {
+      setEditorError(errorMessage(error));
+    } finally {
+      setLoadingEditor(false);
+    }
+  }
+
   const begin = useCallback(async () => {
     if (!preview) return;
     setFailure(null);
@@ -126,7 +148,9 @@ export default function App() {
     setProgress(null);
     setScreen("working");
     try {
-      const start = await window.sermonCleaner.startProcessing(preview.previewId, targetLufs);
+      const start = clips
+        ? await window.sermonCleaner.startProcessing(preview.previewId, targetLufs, clips)
+        : await window.sermonCleaner.startProcessing(preview.previewId, targetLufs);
       currentJobId.current = start.jobId;
       setPreview(null);
     } catch (error) {
@@ -138,7 +162,7 @@ export default function App() {
       });
       setScreen("error");
     }
-  }, [preview, targetLufs]);
+  }, [preview, targetLufs, clips]);
 
   const chooseFile = useCallback(async () => {
     if (screen === "working") return;
@@ -213,7 +237,7 @@ export default function App() {
         </span>
       </header>
 
-      <section className="hero" id="main">
+      <section className="hero" id="main" hidden={screen === "adjusting"}>
         <p className="eyebrow">Clear voice. Consistent volume.</p>
         <h1>Make every word<br />easier to hear.</h1>
         <p className="lede">
@@ -222,7 +246,7 @@ export default function App() {
         </p>
       </section>
 
-      <section className="workspace" aria-live="polite">
+      <section className={screen === "adjusting" ? "workspace adjusting" : "workspace"} aria-live="polite">
         {screen === "idle" && (
           <div
             className={`drop-card${isDragging ? " is-dragging" : ""}`}
@@ -260,52 +284,63 @@ export default function App() {
 
         {screen === "adjusting" && preview && (
           <div className="preview-card">
-            <p className="status-label">Preview output volume</p>
             <h2 title={preview.file.name}>{preview.file.name}</h2>
-            <p className="preview-note">
-              This cleaned {formatDuration(preview.sampleDurationSeconds)} sample starts at {formatDuration(preview.sampleStartSeconds)}.
-              Press play, then move the slider while listening.
-            </p>
-            <audio
-              ref={previewAudio}
-              controls
-              preload="auto"
-              src={preview.audioUrl}
-              onLoadedMetadata={() => {
-                if (previewAudio.current) previewAudio.current.volume = previewPlaybackGain(targetLufs);
-              }}
-            >
-              Your browser cannot play this audio preview.
-            </audio>
-            <div className="volume-control">
-              <div className="volume-heading">
-                <label htmlFor="target-loudness">Output volume</label>
-                <output htmlFor="target-loudness">
-                  {targetLufs === LOUDNESS_TARGET.defaultIntegrated
-                    ? `Default (${targetLufs} LUFS)`
-                    : `${targetLufs < LOUDNESS_TARGET.defaultIntegrated ? "Quieter" : "Louder"} (${targetLufs} LUFS)`}
-                </output>
+            {waveform ? (
+              <Editor id={preview.previewId} data={waveform} onEdit={setClips} volumeAudio={previewAudio} />
+            ) : (
+              <button className="secondary-button cut-button" disabled={loadingEditor} onClick={openEditor}>
+                {loadingEditor ? "Preparing waveform…" : <><Scissors />Cut audio</>}
+              </button>
+            )}
+            {editorError && <p role="alert">{editorError}</p>}
+            <div className="volume-panel">
+              <div className="sample">
+                <p className="status-label">Preview output volume</p>
+                {preview.audioUrl ? <>
+                  <p className="preview-note">
+                    Cleaned sample from {formatDuration(preview.sampleStartSeconds)} in the original.
+                  </p>
+                  <audio
+                    ref={previewAudio}
+                    controls
+                    preload="auto"
+                    src={preview.audioUrl}
+                    onLoadedMetadata={() => {
+                      if (previewAudio.current) previewAudio.current.volume = previewPlaybackGain(targetLufs);
+                    }}
+                  />
+                </> : <p className="preview-note">The midpoint sample is silent. You can still cut and clean this recording.</p>}
               </div>
-              <input
-                id="target-loudness"
-                type="range"
-                min={LOUDNESS_TARGET.minimum}
-                max={LOUDNESS_TARGET.maximum}
-                step={1}
-                value={targetLufs}
-                aria-valuetext={`${targetLufs} LUFS${targetLufs === LOUDNESS_TARGET.defaultIntegrated ? ", default" : ""}`}
-                onChange={(event) => setTargetLufs(Number(event.target.value))}
-              />
-              <div className="volume-scale" aria-hidden="true">
-                <span>Quiet<br /><small>{LOUDNESS_TARGET.minimum} LUFS</small></span>
-                <span>Default<br /><small>{LOUDNESS_TARGET.defaultIntegrated} LUFS</small></span>
-                <span>Louder<br /><small>{LOUDNESS_TARGET.maximum} LUFS</small></span>
+              <div className="volume-control">
+                <div className="volume-heading">
+                  <label htmlFor="target-loudness">Output volume</label>
+                  <output htmlFor="target-loudness">
+                    {targetLufs === LOUDNESS_TARGET.defaultIntegrated
+                      ? `Default (${targetLufs} LUFS)`
+                      : `${targetLufs < LOUDNESS_TARGET.defaultIntegrated ? "Quieter" : "Louder"} (${targetLufs} LUFS)`}
+                  </output>
+                </div>
+                <input
+                  id="target-loudness"
+                  type="range"
+                  min={LOUDNESS_TARGET.minimum}
+                  max={LOUDNESS_TARGET.maximum}
+                  step={1}
+                  value={targetLufs}
+                  aria-valuetext={`${targetLufs} LUFS${targetLufs === LOUDNESS_TARGET.defaultIntegrated ? ", default" : ""}`}
+                  onChange={(event) => setTargetLufs(Number(event.target.value))}
+                />
+                <div className="volume-scale" aria-hidden="true">
+                  <span>Quiet<br /><small>{LOUDNESS_TARGET.minimum} LUFS</small></span>
+                  <span>Default<br /><small>{LOUDNESS_TARGET.defaultIntegrated} LUFS</small></span>
+                  <span>Louder<br /><small>{LOUDNESS_TARGET.maximum} LUFS</small></span>
+                </div>
               </div>
             </div>
-            <p className="speaker-note">Your computer’s speaker volume also affects what you hear.</p>
+            <p className="speaker-note">Your original recording stays unchanged.</p>
             <div className="preview-actions">
-              <button className="primary-button" type="button" onClick={begin}>Clean full recording</button>
-              <button className="secondary-button" type="button" onClick={reset}>Choose another recording</button>
+              <button className="primary-button" type="button" disabled={loadingEditor} onClick={begin}>{clips ? "Clean edited recording" : "Clean full recording"}</button>
+              <button className="secondary-button" type="button" disabled={loadingEditor} onClick={reset}>Choose another recording</button>
             </div>
           </div>
         )}
@@ -353,7 +388,7 @@ export default function App() {
             <p className="status-label">Cleaning complete</p>
             <h2>Your sermon is ready.</h2>
             <p className="result-name">{result.outputName}</p>
-            <p className="result-target">Normalized to {result.targetLufs} LUFS</p>
+            <p className="result-target"><span>{formatDuration(result.durationSeconds)} · </span>Normalized to {result.targetLufs} LUFS</p>
             <audio controls preload="metadata" src={result.audioUrl}>
               Your browser cannot play this audio preview.
             </audio>

@@ -20,6 +20,8 @@ const IPC = {
   registerDrop: "audio:register-drop",
   preview: "audio:preview",
   discardPreview: "audio:discard-preview",
+  editor: "audio:editor",
+  read: "audio:read",
   start: "audio:start",
   cancel: "audio:cancel",
   open: "audio:open",
@@ -170,11 +172,13 @@ function configureIpc(): void {
     if (processor && typeof previewId === "string") await processor.discardPreview(previewId);
   });
 
-  ipcMain.handle(IPC.start, (_event, previewId: unknown, targetLufs: unknown) => {
+  ipcMain.handle(IPC.editor, (_event, id) => processor!.prepareEditor(id));
+  ipcMain.handle(IPC.read, (_event, id, clips, from, to) => processor!.readAudio(id, clips, from, to));
+  ipcMain.handle(IPC.start, (_event, previewId: unknown, targetLufs: unknown, clips) => {
     if (!processor || typeof previewId !== "string") {
       throw new ProcessingError("PREVIEW_FAILED", "Prepare the volume preview again.");
     }
-    return processor.start(previewId, targetLufs as number);
+    return processor.start(previewId, targetLufs as number, clips);
   });
 
   ipcMain.handle(IPC.cancel, async (_event, jobId: unknown) => {

@@ -33,6 +33,8 @@ beforeEach(() => {
       sampleDurationSeconds: 3,
       referenceLufs: -14,
     }),
+    prepareEditor: vi.fn(),
+    readAudio: vi.fn(),
     discardPreview: vi.fn(),
     startProcessing: vi.fn().mockResolvedValue({ jobId: "job-1" }),
     cancelProcessing: vi.fn(),

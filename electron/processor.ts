@@ -1,3 +1,6 @@
+import { pipeline } from "node:stream/promises";
+import { editedAudio, waveform, type Edit } from "./editing";
+import { CHUNK_MS, SAMPLE_RATE, lengthMs, validClips, type Clip, type Waveform } from "../src/timeline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import {
@@ -62,6 +65,7 @@ interface JobRecord {
   partialPath: string | null;
   result: ProcessingResult | null;
   targetLufs: number;
+  edit?: Edit;
 }
 
 interface PreviewRecord {
@@ -69,6 +73,7 @@ interface PreviewRecord {
   sourcePath: string;
   outputPath: string;
   preview: AudioPreview;
+  pcm?: { path: string; durationMs: number };
 }
 
 interface RunResult {
@@ -174,7 +179,7 @@ export class AudioProcessor {
         silenceIntervals,
       );
       const segment = { startSeconds: sampleStartSeconds, durationSeconds: sampleDurationSeconds };
-      await mkdir(this.options.previewDirectory, { recursive: true });
+      await mkdir(this.options.previewDirectory, { recursive: true, mode: 0o700 });
       const partialPath = path.join(this.options.previewDirectory, `.${previewId}.partial.mp3`);
       const outputPath = path.join(this.options.previewDirectory, `${previewId}.mp3`);
       task.partialPath = partialPath;
@@ -189,27 +194,32 @@ export class AudioProcessor {
           segment,
         ),
       );
-      const measurements = parseLoudnormStats(analysis.stderr);
-      await this.run(
-        task,
-        this.options.ffmpegPath,
-        exportArguments(
-          sourcePath,
-          partialPath,
-          measurements,
-          LOUDNESS_TARGET.maximum,
-          segment,
-        ),
-      );
-      await rename(partialPath, outputPath);
+      // A long pause can cover the entire midpoint sample. Keep the editor
+      // available even when there is no measurable volume in that sample.
+      const silent = /"input_i"\s*:\s*"-inf"/i.test(analysis.stderr);
+      if (!silent) {
+        const measurements = parseLoudnormStats(analysis.stderr);
+        await this.run(
+          task,
+          this.options.ffmpegPath,
+          exportArguments(
+            sourcePath,
+            partialPath,
+            measurements,
+            LOUDNESS_TARGET.maximum,
+            segment,
+          ),
+        );
+        await rename(partialPath, outputPath);
+      }
       task.partialPath = null;
 
       const preview: AudioPreview = {
         previewId,
         file,
-        audioUrl: `sermon-audio://preview/${previewId}`,
+        audioUrl: silent ? null : `sermon-audio://preview/${previewId}`,
         sampleStartSeconds,
-        sampleDurationSeconds,
+        sampleDurationSeconds: silent ? 0 : sampleDurationSeconds,
         referenceLufs: LOUDNESS_TARGET.maximum,
       };
       this.previews.set(previewId, { id: previewId, sourcePath, outputPath, preview });
@@ -228,18 +238,75 @@ export class AudioProcessor {
   }
 
   previewPathFor(previewId: string): string | null {
-    return this.previews.get(previewId)?.outputPath ?? null;
+    const record = this.previews.get(previewId);
+    return record?.preview.audioUrl ? record.outputPath : null;
+  }
+
+  async prepareEditor(id: string): Promise<Waveform> {
+    const record = this.previews.get(id);
+    if (!record || this.activeJobId || this.previewTask || record.pcm) {
+      throw new ProcessingError("BUSY", "Select the recording again.");
+    }
+    const pcmPath = path.join(this.options.previewDirectory, id + ".pcm");
+    const task: JobRecord = {
+      id, sourcePath: record.sourcePath, startedAt: Date.now(), cancelRequested: false,
+      child: null, partialPath: pcmPath, result: null, targetLufs: LOUDNESS_TARGET.maximum,
+    };
+    this.previewTask = task;
+    try {
+      await this.assertEnoughDiskSpace(this.options.previewDirectory,
+        record.preview.file.durationSeconds, SAMPLE_RATE * 2);
+      await this.run(task, this.options.ffmpegPath, [
+        "-v", "error", "-nostdin", "-n", "-i", record.sourcePath, "-map", "0:a:0",
+        "-t", String(MAX_DURATION_SECONDS + 1), "-ar", String(SAMPLE_RATE), "-ac", "1",
+        "-f", "s16le", pcmPath,
+      ]);
+      const data = await waveform(pcmPath, () => this.throwIfCancelled(task));
+      this.throwIfCancelled(task);
+      if (!this.previews.has(id)) throw new Error("Preview discarded.");
+      record.pcm = { path: pcmPath, durationMs: data.durationMs };
+      task.partialPath = null;
+      return data;
+    } finally {
+      await this.removePartial(task);
+      this.previewTask = null;
+    }
+  }
+
+  private editFor(id: string, clips: Clip[]): Edit {
+    const pcm = this.previews.get(id)?.pcm;
+    if (!pcm || !validClips(clips, pcm.durationMs)) {
+      throw new ProcessingError("INVALID_AUDIO", "Check the selected audio ranges.");
+    }
+    return { ...pcm, clips };
+  }
+
+  async readAudio(id: string, clips: Clip[], from: number, to: number): Promise<Int16Array> {
+    const edit = this.editFor(id, clips);
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 ||
+        to <= from || to > lengthMs(clips) || to - from > CHUNK_MS) {
+      throw new ProcessingError("INVALID_AUDIO", "Invalid playback interval.");
+    }
+    const buffers: Buffer[] = [];
+    for await (const chunk of editedAudio(edit, from, to)) buffers.push(chunk);
+    const bytes = Buffer.concat(buffers);
+    return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2).slice();
   }
 
   async discardPreview(previewId: string): Promise<void> {
     const record = this.previews.get(previewId);
     if (!record) return;
     this.previews.delete(previewId);
+    if (this.previewTask?.id === previewId) {
+      this.previewTask.cancelRequested = true;
+      this.previewTask.child?.kill("SIGTERM");
+    }
+    if (record.pcm) await rm(record.pcm.path, { force: true }).catch(() => undefined);
     await rm(record.outputPath, { force: true }).catch(() => undefined);
   }
 
-  start(previewId: string, targetLufs: number): JobStart {
-    if (this.activeJobId) {
+  start(previewId: string, targetLufs: number, clips?: Clip[]): JobStart {
+    if (this.activeJobId || this.previewTask) {
       throw new ProcessingError("BUSY", "Finish or cancel the current sermon first.");
     }
     if (!isValidLoudnessTarget(targetLufs)) {
@@ -253,6 +320,10 @@ export class AudioProcessor {
       throw new ProcessingError("PREVIEW_FAILED", "Prepare the volume preview again.");
     }
 
+    const edit = clips === undefined ? undefined : this.editFor(previewId, clips);
+    if (edit && lengthMs(edit.clips) < 400) {
+      throw new ProcessingError("INVALID_AUDIO", "Keep at least 0.4 seconds for loudness measurement.");
+    }
     const id = randomUUID();
     const job: JobRecord = {
       id,
@@ -263,9 +334,11 @@ export class AudioProcessor {
       partialPath: null,
       result: null,
       targetLufs,
+      edit,
     };
     this.jobs.set(id, job);
     this.activeJobId = id;
+    if (edit) preview.pcm = undefined; // The job now owns the temporary audio.
     void this.discardPreview(previewId);
     void this.process(job);
     return { jobId: id };
@@ -294,6 +367,11 @@ export class AudioProcessor {
     active.cancelRequested = true;
     active.child?.kill("SIGTERM");
     await this.removePartial(active);
+    await this.removeEdit(active);
+  }
+
+  private async removeEdit(job: JobRecord) {
+    if (job.edit) await rm(job.edit.path, { force: true }).catch(() => undefined);
   }
 
   private async process(job: JobRecord): Promise<void> {
@@ -301,6 +379,7 @@ export class AudioProcessor {
       const selection = await this.selectionFor(job.sourcePath);
       this.emitProgress(job, "validating", 1, 0, 0, "Checking the recording…");
       const file = await this.probeInput(job, selection);
+      if (job.edit) file.durationSeconds = lengthMs(job.edit.clips) / 1000;
       this.throwIfCancelled(job);
 
       const outputDirectory = await this.chooseOutputDirectory(job.sourcePath);
@@ -327,6 +406,7 @@ export class AudioProcessor {
           job.sourcePath,
           process.platform === "win32" ? "NUL" : "/dev/null",
           job.targetLufs,
+          job.edit ? "edited" : undefined,
         ),
         (line) => {
           const seconds = parseProgressSeconds(line);
@@ -357,7 +437,8 @@ export class AudioProcessor {
       await this.run(
         job,
         this.options.ffmpegPath,
-        exportArguments(job.sourcePath, job.partialPath, measurements, job.targetLufs),
+        exportArguments(job.sourcePath, job.partialPath, measurements, job.targetLufs,
+          job.edit ? "edited" : undefined),
         (line) => {
           const seconds = parseProgressSeconds(line);
           if (seconds === null) return;
@@ -422,6 +503,7 @@ export class AudioProcessor {
     } finally {
       job.child = null;
       if (this.activeJobId === job.id) this.activeJobId = null;
+      await this.removeEdit(job);
     }
   }
 
@@ -521,13 +603,13 @@ export class AudioProcessor {
     }
   }
 
-  private async assertEnoughDiskSpace(directory: string, durationSeconds: number): Promise<void> {
+  private async assertEnoughDiskSpace(directory: string, durationSeconds: number, bytesPerSecond = 16_000): Promise<void> {
     try {
       const disk = await statfs(directory);
       const available = Number(disk.bavail) * Number(disk.bsize);
-      const expectedMp3Bytes = durationSeconds * 16_000;
+      const expectedBytes = durationSeconds * bytesPerSecond;
       const safetyMargin = 100 * 1024 * 1024;
-      if (available < expectedMp3Bytes + safetyMargin) {
+      if (available < expectedBytes + safetyMargin) {
         throw new ProcessingError(
           "INSUFFICIENT_DISK",
           "There is not enough free space to safely create the cleaned recording.",
@@ -549,12 +631,19 @@ export class AudioProcessor {
     this.throwIfCancelled(job);
 
     return new Promise((resolve, reject) => {
+      const edit = args.includes("pipe:0") ? job.edit : undefined;
       const child = spawn(executable, args, {
         shell: false,
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
       });
       job.child = child;
+      let streamError: unknown;
+      const input = edit ? pipeline(editedAudio(edit), child.stdin).catch(error => {
+        streamError = error;
+        child.kill("SIGTERM");
+      }) : undefined;
+      if (!edit) child.stdin.end();
 
       let stdout = "";
       let stderr = "";
@@ -588,13 +677,14 @@ export class AudioProcessor {
         }
         reject(error);
       });
-      child.on("close", (code) => {
+      child.on("close", async (code) => {
+        await input;
         job.child = null;
         if (job.cancelRequested) {
           reject(new ProcessingError("CANCELLED", "Processing was cancelled."));
           return;
         }
-        if (code !== 0) {
+        if (code !== 0 || streamError) {
           const diagnostic = stderr.trim().split(/\r?\n/).slice(-4).join("\n");
           console.error(`Audio processor exited with code ${code}:\n${diagnostic}`);
           reject(
@@ -645,9 +735,7 @@ export class AudioProcessor {
   }
 
   private async discardAllPreviews(): Promise<void> {
-    const records = [...this.previews.values()];
-    this.previews.clear();
-    await Promise.all(records.map((record) => rm(record.outputPath, { force: true }).catch(() => undefined)));
+    await Promise.all([...this.previews.keys()].map(id => this.discardPreview(id)));
   }
 
   private toFailure(
