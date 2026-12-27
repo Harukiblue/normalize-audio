@@ -1,3 +1,5 @@
+import type { Clip, Waveform } from "./timeline";
+
 export const MAX_DURATION_SECONDS = 90 * 60;
 
 export type JobState =
@@ -39,7 +41,7 @@ export interface AudioFileInfo extends AudioSelection {
 export interface AudioPreview {
   previewId: string;
   file: AudioFileInfo;
-  audioUrl: string;
+  audioUrl: string | null;
   sampleStartSeconds: number;
   sampleDurationSeconds: number;
   referenceLufs: number;
@@ -87,7 +89,9 @@ export interface SermonCleanerApi {
   registerDroppedFile: (file: File) => Promise<AudioSelection>;
   preparePreview: (sourcePath: string) => Promise<AudioPreview>;
   discardPreview: (previewId: string) => Promise<void>;
-  startProcessing: (previewId: string, targetLufs: number) => Promise<JobStart>;
+  prepareEditor: (previewId: string) => Promise<Waveform>;
+  readAudio: (previewId: string, clips: Clip[], from: number, to: number) => Promise<Int16Array>;
+  startProcessing: (previewId: string, targetLufs: number, clips?: Clip[]) => Promise<JobStart>;
   cancelProcessing: (jobId: string) => Promise<void>;
   openOutput: (jobId: string) => Promise<void>;
   revealOutput: (jobId: string) => Promise<void>;

@@ -48,10 +48,20 @@ You can move the AppImage to a permanent folder before running it. If your distr
 ### Clean a sermon
 
 1. Choose **Choose recording** (or drop an audio file onto the window).
-2. Play the cleaned three-second sample selected near the middle of the recording.
-3. Move **Output volume** from −24 to −14 LUFS if needed. The default remains −16 LUFS.
-4. Choose **Clean full recording** and wait while the whole sermon is cleaned and normalized to the selected target.
-5. When processing finishes, use **Show in folder** to find the new `-cleaned.mp3` file beside the original recording. The original file is never modified.
+2. Optionally choose **Cut audio** to remove pauses or unwanted sections.
+3. Play the cleaned three-second sample from the original recording to check the volume, if available.
+4. Move **Output volume** from −24 to −14 LUFS if needed. The default remains −16 LUFS.
+5. Choose **Clean edited recording** after cutting, or **Clean full recording** to process the original.
+6. When processing finishes, use **Show in folder** to find the new `-cleaned.mp3` file beside the original recording. The original file is never modified.
+
+### Cut audio
+
+Click the waveform to seek, then choose **Play**. Drag across a pause and adjust either handle, or enter **Start** and **End** as minutes and seconds (for example, `12:20.250`). Use **+** and **−** to zoom and the scrollbar to move through the recording.
+
+- **Play selection** plays the audio you highlighted.
+- **Preview cut** skips the highlight and plays up to three seconds on either side of the join. These controls play unprocessed audio.
+- **Remove selection** applies the cut. The waveform and timestamps now refer to the shortened recording. Repeat for other pauses, or use **Undo** and **Redo**.
+- Only applied cuts affect the cleaned MP3. Cuts are session-only. Choosing another recording, cancelling export or closing the app discards them.
 
 ## What it does
 
@@ -107,7 +117,7 @@ The exact cleanup preset lives in `electron/audio-utils.ts`. Both passes use the
 
 ## Privacy and files
 
-The production renderer is context-isolated, has no Node.js access, blocks external navigation, and denies outbound HTTP(S) requests. Source recordings are read directly and never modified or copied into application storage. A failed or cancelled job removes only its uniquely named partial output.
+The production renderer is context-isolated, has no Node.js access, blocks external navigation, and denies outbound HTTP(S) requests. Source recordings are never modified. Opening the editor creates a temporary local 48 kHz mono PCM copy (about 518 MB for 90 minutes). The app removes it when the preview is discarded, the job finishes or the app quits normally. Playback and both loudness passes stream the retained sections with 5 ms fades at cut edges. A failed or cancelled job also removes its uniquely named partial output.
 
 ## Distribution
 

@@ -1,3 +1,4 @@
+import { SAMPLE_RATE } from "../src/timeline";
 import { constants as fsConstants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
@@ -188,19 +189,31 @@ export function silenceScanArguments(
   ];
 }
 
+type Source = { startSeconds: number; durationSeconds: number } | "edited";
+
+function inputArguments(path: string, source?: Source, metadata = false): string[] {
+  if (source === "edited") {
+    // Only map audio from the pipe. The original input supplies metadata.
+    return ["-f", "s16le", "-ar", String(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+      ...(metadata ? ["-i", path] : [])];
+  }
+  return [
+    ...(source ? ["-ss", String(source.startSeconds), "-t", String(source.durationSeconds)] : []),
+    "-i", path,
+  ];
+}
+
 export function analysisArguments(
   inputPath: string,
   nullTarget: string,
   targetLufs: number = LOUDNESS_TARGET.defaultIntegrated,
-  segment?: { startSeconds: number; durationSeconds: number },
+  segment?: Source,
 ): string[] {
   if (!isValidLoudnessTarget(targetLufs)) throw new Error("Invalid loudness target.");
   return [
     "-hide_banner",
     "-nostdin",
-    ...(segment ? ["-ss", String(segment.startSeconds), "-t", String(segment.durationSeconds)] : []),
-    "-i",
-    inputPath,
+    ...inputArguments(inputPath, segment),
     "-map",
     "0:a:0",
     "-vn",
@@ -220,7 +233,7 @@ export function exportArguments(
   partialOutputPath: string,
   measurements: LoudnormStats,
   targetLufs: number = LOUDNESS_TARGET.defaultIntegrated,
-  segment?: { startSeconds: number; durationSeconds: number },
+  segment?: Source,
 ): string[] {
   if (!isValidLoudnessTarget(targetLufs)) throw new Error("Invalid loudness target.");
   const normalized = [
@@ -240,14 +253,12 @@ export function exportArguments(
     "-hide_banner",
     "-nostdin",
     "-n",
-    ...(segment ? ["-ss", String(segment.startSeconds), "-t", String(segment.durationSeconds)] : []),
-    "-i",
-    inputPath,
+    ...inputArguments(inputPath, segment, true),
     "-map",
     "0:a:0",
     "-vn",
     "-map_metadata",
-    "0",
+    segment === "edited" ? "1" : "0",
     "-af",
     `${AUDIO_FILTER_CHAIN},${normalized}`,
     "-ar",

@@ -6,6 +6,8 @@ const IPC = {
   registerDrop: "audio:register-drop",
   preview: "audio:preview",
   discardPreview: "audio:discard-preview",
+  editor: "audio:editor",
+  read: "audio:read",
   start: "audio:start",
   cancel: "audio:cancel",
   open: "audio:open",
@@ -19,8 +21,10 @@ const api: SermonCleanerApi = {
     ipcRenderer.invoke(IPC.registerDrop, webUtils.getPathForFile(file)),
   preparePreview: (sourcePath) => ipcRenderer.invoke(IPC.preview, sourcePath),
   discardPreview: (previewId) => ipcRenderer.invoke(IPC.discardPreview, previewId),
-  startProcessing: (previewId, targetLufs) =>
-    ipcRenderer.invoke(IPC.start, previewId, targetLufs),
+  prepareEditor: (id) => ipcRenderer.invoke(IPC.editor, id),
+  readAudio: (id, clips, from, to) => ipcRenderer.invoke(IPC.read, id, clips, from, to),
+  startProcessing: (previewId, targetLufs, clips) =>
+    ipcRenderer.invoke(IPC.start, previewId, targetLufs, clips),
   cancelProcessing: (jobId) => ipcRenderer.invoke(IPC.cancel, jobId),
   openOutput: (jobId) => ipcRenderer.invoke(IPC.open, jobId),
   revealOutput: (jobId) => ipcRenderer.invoke(IPC.reveal, jobId),

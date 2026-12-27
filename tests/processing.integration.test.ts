@@ -173,3 +173,60 @@ describe("real FFmpeg cleanup pipeline", () => {
     expect(processor.previewPathFor(preview.previewId)).toBeNull();
   });
 });
+
+it("joins retained audio at the same boundaries for playback and both MP3 passes", async () => {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const before = await readFile(previewSourcePath);
+  const previewDirectory = path.join(directory, "editing");
+  let resolve!: (output: string) => void;
+  let reject!: (error: Error) => void;
+  const result = new Promise<string>((yes, no) => { resolve = yes; reject = no; });
+  const processor = new AudioProcessor({
+    ffmpegPath: ffmpegPath!, ffprobePath: ffprobePath!, downloadsDirectory: directory,
+    previewDirectory, emit: event => {
+      if (event.state === "completed") resolve(event.outputPath);
+      if (event.state === "failed") reject(new Error(event.message));
+    },
+  });
+  const { previewId } = await processor.preparePreview(previewSourcePath);
+  const data = await processor.prepareEditor(previewId);
+  expect(data.durationMs).toBe(70000);
+  expect(data.peaks[3500]).toBe(0);
+  expect(data.peaks[3000]).toBeGreaterThan(0);
+  const clips = [{ start: 29000, end: 33400 }, { start: 36600, end: 41000 }];
+  await expect(processor.readAudio(previewId, clips, 0, 5000)).rejects.toThrow();
+  expect(() => processor.start(previewId, -16, [])).toThrow();
+  const join = await processor.readAudio(previewId, clips, 4300, 4500);
+  expect(join).toHaveLength(9600);
+  expect(join[4799]).toBe(0);
+  expect(join[4800]).toBe(0);
+  expect(Math.max(...join.slice(0, 2400))).toBeGreaterThan(100);
+  expect(Math.max(...join.slice(7200))).toBeGreaterThan(100);
+  const { jobId } = processor.start(previewId, -16, clips);
+  const output = await result;
+  expect(processor.resultFor(jobId)?.durationSeconds).toBe(8.8);
+  const probe = await ffprobe(["-v", "error", "-show_entries", "format=duration", "-of", "json", output]);
+  expect(Math.abs(Number(JSON.parse(probe.stdout).format.duration) - 8.8)).toBeLessThan(0.1);
+  const scan = await ffmpeg(["-i", output, "-af", "silencedetect=noise=-45dB:d=0.2",
+    "-f", "null", "-"]);
+  expect(scan.stderr).not.toContain("silence_start:");
+  expect((await readFile(previewSourcePath)).equals(before)).toBe(true);
+  await expect.poll(() => readdir(previewDirectory)).toEqual([]);
+}, 30000);
+
+it("allows editing when the entire volume preview window is silent", async () => {
+  const source = path.join(directory, "Long pause.wav");
+  await ffmpeg(["-f", "lavfi", "-i", "sine=frequency=210:duration=80",
+    "-af", "volume='if(between(t,8,72),0,1)':eval=frame", source]);
+  const processor = new AudioProcessor({
+    ffmpegPath: ffmpegPath!, ffprobePath: ffprobePath!, downloadsDirectory: directory,
+    previewDirectory: path.join(directory, "pause"), emit: () => undefined,
+  });
+  const preview = await processor.preparePreview(source);
+  expect(preview.audioUrl).toBeNull();
+  const wave = await processor.prepareEditor(preview.previewId);
+  expect(wave.peaks[40]).toBeGreaterThan(0);
+  expect(wave.peaks[4000]).toBe(0);
+  await processor.discardPreview(preview.previewId);
+  await expect(processor.readAudio(preview.previewId, [{ start: 0, end: 1000 }], 0, 1000)).rejects.toThrow();
+}, 30000);
